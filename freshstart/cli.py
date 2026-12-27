@@ -25,6 +25,7 @@ import zlib
 from dataclasses import asdict, dataclass, field
 
 from . import __version__
+from .contract import evaluate, load_contract
 
 MAX_METADATA = 2 * 1024 * 1024
 MAX_MEMBERS = 100_000
@@ -53,6 +54,10 @@ class Report:
     entrypoints: list[str] = field(default_factory=list)
     version: str | None = None
     comparison: dict | None = None
+    contract: str | None = None
+    size_bytes: int | None = None
+    uncompressed_bytes: int | None = None
+    archive_paths: list[str] = field(default_factory=list, repr=False)
     inventory: dict[str, str] = field(default_factory=dict, repr=False)
     entrypoint_targets: dict[str, str] = field(default_factory=dict, repr=False)
 
@@ -67,7 +72,8 @@ class Report:
         data = asdict(self)
         data.pop("inventory")
         data.pop("entrypoint_targets")
-        return {"schema_version": 2, **data, "passed": self.passed}
+        data.pop("archive_paths")
+        return {"schema_version": 3, **data, "passed": self.passed}
 
 
 def safe_member(name: str) -> bool:
@@ -176,13 +182,15 @@ def compare_releases(previous: Report, current: Report, strict: bool):
 def inspect_wheel(wheel: Path, report: Report) -> bool:
     """Do not extract archives or execute code."""
     try:
-        if wheel.stat().st_size > MAX_COMPRESSED:
+        report.size_bytes = wheel.stat().st_size
+        if report.size_bytes > MAX_COMPRESSED:
             raise ValueError("wheel exceeds 512 MiB compressed inspection limit")
         with zipfile.ZipFile(wheel) as z:
             infos = z.infolist()
             if len(infos) > MAX_MEMBERS:
                 raise ValueError("wheel has too many archive members")
-            if sum(i.file_size for i in infos) > MAX_UNCOMPRESSED:
+            report.uncompressed_bytes = sum(i.file_size for i in infos)
+            if report.uncompressed_bytes > MAX_UNCOMPRESSED:
                 raise ValueError("wheel exceeds 512 MiB uncompressed inspection limit")
             names = [i.filename for i in infos]
             if len(names) != len(set(names)):
@@ -190,6 +198,7 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             if any(not safe_member(i.filename) or stat.S_ISLNK(i.external_attr >> 16) for i in infos):
                 raise ValueError("unsafe archive path or symlink")
             files = {i.filename for i in infos if not i.is_dir()}
+            report.archive_paths = sorted(files)
             dirs = {name.split("/")[0] for name in names if name.split("/")[0].endswith(".dist-info")}
             if len(dirs) != 1:
                 raise ValueError("wheel must have exactly one .dist-info directory")
@@ -379,6 +388,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="freshstart", description=__doc__)
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("wheel", type=Path, help="local .whl file; not an URL or source directory")
+    parser.add_argument("--contract", type=Path, metavar="JSON", help="verify a local release contract without executing package code")
     parser.add_argument("--compare", type=Path, metavar="PREVIOUS_WHEEL", help="compare payload with a previous local wheel")
     parser.add_argument("--fail-on-removed-entrypoints", action="store_true", help="fail if comparison finds removed console scripts")
     parser.add_argument("--run", action="store_true", help="execute TRUSTED wheel in a temporary venv; not sandboxed")
@@ -410,9 +420,22 @@ def main(argv=None) -> int:
         if not args.wheelhouse.is_dir():
             parser.error("--wheelhouse must be an existing directory")
         args.wheelhouse = args.wheelhouse.resolve()
+    contract = None
+    if args.contract:
+        try:
+            contract = load_contract(args.contract)
+        except (OSError, ValueError, UnicodeError, RecursionError) as error:
+            parser.error(f"invalid release contract: {error}")
     wheel = args.wheel.resolve()
     report = Report(wheel.name, "consumer" if args.run else "inspect")
+    if args.contract:
+        report.contract = args.contract.name
     if inspect_wheel(wheel, report):
+        if contract:
+            for result in evaluate(contract, package=report.package, version=report.version,
+                                   paths=report.archive_paths, entrypoints=report.entrypoints,
+                                   size_bytes=report.size_bytes, uncompressed_bytes=report.uncompressed_bytes):
+                report.add(result.phase, "pass" if result.passed else "fail", result.detail, hint=result.hint)
         if args.compare:
             previous = Report(args.compare.name, "inspect")
             inspect_wheel(args.compare.resolve(), previous)
@@ -423,6 +446,8 @@ def main(argv=None) -> int:
                         report.add("previous archive", "fail", check.detail)
         if args.run and report.passed:
             runtime_check(wheel, report, args)
+        elif args.run:
+            report.add("runtime", "skip", "static release checks failed; package execution not attempted")
     if not args.run:
         report.add("runtime", "skip", "inspection only; pass --run and a smoke check to execute trusted code")
     if args.json:

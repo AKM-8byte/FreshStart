@@ -1,0 +1,14 @@
+{
+  "package": "freshstart-demo",
+  "required_files": [
+    "freshstart_demo/core.py",
+    "*.dist-info/METADATA"
+  ],
+  "forbidden_files": [
+    "*/__pycache__/*",
+    "*.pyc"
+  ],
+  "required_entrypoints": ["freshstart-demo"],
+  "max_size_bytes": 16384,
+  "max_uncompressed_bytes": 32768
+}
