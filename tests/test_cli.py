@@ -298,5 +298,37 @@ class TestFreshStart(unittest.TestCase):
         self.assertNotIn("removed dependencies", phases)
 
 
+    def test_compare_redacts_direct_reference_urls_in_json_and_text(self):
+        secret_old = "private-dep @ https://secret-old-token@internal.example.invalid/old.git"
+        secret_new = "private-dep @ https://secret-new-token@internal.example.invalid/new.git"
+        prev = self._build_synthetic_wheel(
+            "synth-0.3.0-py3-none-any.whl",
+            "0.3.0",
+            f"Requires-Dist: ordinary>=1\nRequires-Dist: {secret_old}\n",
+        )
+        curr = self._build_synthetic_wheel(
+            "synth-0.3.1-py3-none-any.whl",
+            "0.3.1",
+            f"Requires-Dist: ordinary>=2\nRequires-Dist: {secret_new}\n",
+        )
+        for extra in (["--json"], []):
+            response = self.cli(curr, "--compare", prev, *extra)
+            self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+            combined = response.stdout + response.stderr
+            for leak in ("secret-old-token", "secret-new-token", "internal.example.invalid", "private-dep @"):
+                self.assertNotIn(leak, combined)
+            if extra:
+                data = json.loads(response.stdout)
+                comp = data["comparison"]
+                self.assertTrue(comp["direct_references_changed"])
+                self.assertEqual(comp["added_requires_dist"], ["ordinary>=2"])
+                self.assertEqual(comp["removed_requires_dist"], ["ordinary>=1"])
+                phases = {c["phase"]: c["status"] for c in data["checks"]}
+                self.assertEqual(phases["dependencies"], "warn")
+                self.assertEqual(phases["direct-reference dependencies changed"], "warn")
+            else:
+                self.assertIn("direct-reference dependencies changed", response.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
