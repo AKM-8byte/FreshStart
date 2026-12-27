@@ -153,6 +153,32 @@ def canonical_package(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def verify_wheel_tags(wheel: Path, tags: list[str]) -> None:
+    """Compare the filename's compressed tag set with the expanded WHEEL headers."""
+    fields = wheel.stem.split("-")
+    if len(fields) not in (5, 6) or (len(fields) == 6 and not re.match(r"[0-9]", fields[2])):
+        raise ValueError("invalid wheel filename: expected an optional build number and three tags")
+    if any(not re.fullmatch(r"\w+(?:\.\w+)*", field, re.ASCII) for field in fields[-3:]):
+        raise ValueError("invalid wheel filename compatibility tags")
+    interpreters, abis, platforms = (set(field.lower().split(".")) for field in fields[-3:])
+    if not all(name.isidentifier() for name in interpreters):
+        raise ValueError("invalid wheel filename Python tag")
+
+    declared = set()
+    for tag in tags:
+        tag = tag.strip()
+        if not re.fullmatch(r"[A-Za-z_]\w*-\w+-\w+", tag, re.ASCII):
+            raise ValueError("invalid WHEEL Tag: expected an expanded python-abi-platform triple")
+        declared.add(tuple(tag.lower().split("-")))
+
+    # Check cardinality and membership without materializing the Cartesian product.
+    if len(declared) != len(interpreters) * len(abis) * len(platforms) or any(
+        py not in interpreters or abi not in abis or platform not in platforms
+        for py, abi, platform in declared
+    ):
+        raise ValueError("wheel filename compatibility tags do not match WHEEL Tag headers")
+
+
 def compare_releases(previous: Report, current: Report, strict: bool):
     if not previous.passed:
         current.add("compare", "fail", "previous wheel failed its own archive verification")
@@ -269,7 +295,8 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             if report.direct_references:
                 report.add("dependencies", "warn", "direct-reference dependency detected; runtime check refused")
             wheel_metadata = email.parser.Parser().parsestr(read_small(z, f"{base}/WHEEL"))
-            if not wheel_metadata.get("Wheel-Version") or not wheel_metadata.get_all("Tag"):
+            tags = wheel_metadata.get_all("Tag")
+            if not wheel_metadata.get("Wheel-Version") or not tags:
                 raise ValueError("missing Wheel-Version or Tag")
             records = list(csv.reader(io.StringIO(read_small(z, f"{base}/RECORD"))))
             if any(len(row) != 3 for row in records):
@@ -292,6 +319,7 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
                 raise ValueError("wheel filename distribution does not match METADATA Name")
             if filename_name != canonical_package(dist_name):
                 raise ValueError("wheel filename distribution does not match .dist-info directory")
+            verify_wheel_tags(wheel, tags)
             entrypoint_path = f"{base}/entry_points.txt"
             if entrypoint_path in files:
                 config = configparser.ConfigParser(interpolation=None)
