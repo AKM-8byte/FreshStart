@@ -60,6 +60,9 @@ class Report:
     archive_paths: list[str] = field(default_factory=list, repr=False)
     inventory: dict[str, str] = field(default_factory=dict, repr=False)
     entrypoint_targets: dict[str, str] = field(default_factory=dict, repr=False)
+    requires_python: str | None = field(default=None, repr=False)
+    requires_dist: list[str] = field(default_factory=list, repr=False)
+    direct_references: list[str] = field(default_factory=list, repr=False)
 
     @property
     def passed(self) -> bool:
@@ -73,6 +76,9 @@ class Report:
         data.pop("inventory")
         data.pop("entrypoint_targets")
         data.pop("archive_paths")
+        data.pop("requires_python")
+        data.pop("requires_dist")
+        data.pop("direct_references")
         return {"schema_version": 3, **data, "passed": self.passed}
 
 
@@ -139,6 +145,10 @@ def verify_record(z: zipfile.ZipFile, records: list[list[str]], base: str, repor
     report.add("integrity", "pass", f"verified {verified} RECORD digests and sizes")
 
 
+def is_direct_reference(req: str) -> bool:
+    return "@" in req or bool(re.search(r"(?:https?|file|git\+\w+)://", req, re.I))
+
+
 def canonical_package(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
@@ -161,11 +171,26 @@ def compare_releases(previous: Report, current: Report, strict: bool):
         {"name": name, "previous_target": before[name], "current_target": after[name]}
         for name in sorted(before.keys() & after.keys()) if before[name] != after[name]
     ]
+    requires_python_change = (
+        {"previous": previous.requires_python, "current": current.requires_python}
+        if previous.requires_python != current.requires_python else None
+    )
+    added_requires_dist = sorted(set(current.requires_dist) - set(previous.requires_dist))
+    removed_requires_dist = sorted(set(previous.requires_dist) - set(current.requires_dist))
+    prev_direct = set(previous.direct_references)
+    curr_direct = set(current.direct_references)
+    added_direct_count = len(curr_direct - prev_direct)
+    removed_direct_count = len(prev_direct - curr_direct)
+    direct_references_changed = bool(added_direct_count or removed_direct_count)
     current.comparison = {
         "previous_version": previous.version, "current_version": current.version,
         "added_files": added, "removed_files": removed, "changed_files": changed,
         "added_entrypoints": added_entrypoints, "removed_entrypoints": removed_entrypoints,
         "changed_entrypoints": changed_entrypoints,
+        "requires_python_change": requires_python_change,
+        "added_requires_dist": added_requires_dist,
+        "removed_requires_dist": removed_requires_dist,
+        "direct_references_changed": direct_references_changed,
     }
     current.add("compare", "pass", f"{previous.version} -> {current.version}: "
                 f"{len(added)} added, {len(removed)} removed, {len(changed)} changed payload files")
@@ -177,6 +202,32 @@ def compare_releases(previous: Report, current: Report, strict: bool):
                     f"{change['name']}: {change['previous_target']} -> {change['current_target']}")
     if removed_entrypoints:
         current.add("removed entrypoints", "fail" if strict else "warn", ", ".join(removed_entrypoints))
+    if requires_python_change:
+        current.add(
+            "requires-python changed",
+            "warn",
+            f"{requires_python_change['previous'] or '<none>'} -> {requires_python_change['current'] or '<none>'}",
+        )
+    if added_requires_dist:
+        current.add(
+            "added dependencies",
+            "warn",
+            ", ".join(added_requires_dist[:10]) +
+            (f" (+{len(added_requires_dist)-10} more)" if len(added_requires_dist) > 10 else ""),
+        )
+    if removed_requires_dist:
+        current.add(
+            "removed dependencies",
+            "warn",
+            ", ".join(removed_requires_dist[:10]) +
+            (f" (+{len(removed_requires_dist)-10} more)" if len(removed_requires_dist) > 10 else ""),
+        )
+    if direct_references_changed:
+        current.add(
+            "direct-reference dependencies changed",
+            "warn",
+            f"{added_direct_count} added, {removed_direct_count} removed (direct-reference details redacted)",
+        )
 
 
 def inspect_wheel(wheel: Path, report: Report) -> bool:
@@ -210,8 +261,12 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             report.package, report.version = md.get("Name"), md.get("Version")
             if not report.package or not report.version:
                 raise ValueError("missing package name or version")
-            if any("@" in req or re.search(r"(?:https?|file|git\+\w+)://", req, re.I)
-                   for req in md.get_all("Requires-Dist", [])):
+            req_py = md.get("Requires-Python")
+            report.requires_python = req_py.strip() if req_py and req_py.strip() else None
+            all_reqs = [r.strip() for r in md.get_all("Requires-Dist", []) if r.strip()]
+            report.requires_dist = sorted({r for r in all_reqs if not is_direct_reference(r)})
+            report.direct_references = sorted({r for r in all_reqs if is_direct_reference(r)})
+            if report.direct_references:
                 report.add("dependencies", "warn", "direct-reference dependency detected; runtime check refused")
             wheel_metadata = email.parser.Parser().parsestr(read_small(z, f"{base}/WHEEL"))
             if not wheel_metadata.get("Wheel-Version") or not wheel_metadata.get_all("Tag"):

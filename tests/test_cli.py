@@ -256,5 +256,106 @@ class TestFreshStart(unittest.TestCase):
         self.assertIn("missing RECORD", response.stdout)
 
 
+    def _build_synthetic_wheel(self, filename, version, metadata_extra=""):
+        import base64, hashlib
+        path = self.root / filename
+        dist = f"synth-{version}.dist-info"
+        files = {
+            "synth/__init__.py": b"VALUE = 1\n",
+            f"{dist}/METADATA": (
+                f"Metadata-Version: 2.1\nName: synth\nVersion: {version}\n{metadata_extra}"
+            ).encode("utf-8"),
+            f"{dist}/WHEEL": b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        }
+        record_lines = []
+        for name, data in files.items():
+            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+            record_lines.append(f"{name},sha256={digest},{len(data)}")
+        record_lines.append(f"{dist}/RECORD,,")
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in files.items():
+                z.writestr(name, data)
+            z.writestr(f"{dist}/RECORD", "\n".join(record_lines) + "\n")
+        return path
+
+    def test_compare_reports_python_and_dependency_requirement_changes(self):
+        prev = self._build_synthetic_wheel(
+            "synth-0.1.0-py3-none-any.whl",
+            "0.1.0",
+            "Requires-Python: >=3.10\nRequires-Dist: old-helper>=1\nRequires-Dist: shared>=1\n",
+        )
+        curr = self._build_synthetic_wheel(
+            "synth-0.1.1-py3-none-any.whl",
+            "0.1.1",
+            "Requires-Python: >=3.12\nRequires-Dist: shared>=1\nRequires-Dist: example-helper>=2\n",
+        )
+        response = self.cli(curr, "--compare", prev, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        data = json.loads(response.stdout)
+        comp = data["comparison"]
+        self.assertEqual(comp["requires_python_change"], {"previous": ">=3.10", "current": ">=3.12"})
+        self.assertEqual(comp["added_requires_dist"], ["example-helper>=2"])
+        self.assertEqual(comp["removed_requires_dist"], ["old-helper>=1"])
+        phases = {c["phase"]: c["status"] for c in data["checks"]}
+        self.assertEqual(phases["requires-python changed"], "warn")
+        self.assertEqual(phases["added dependencies"], "warn")
+        self.assertEqual(phases["removed dependencies"], "warn")
+
+    def test_compare_ignores_reordered_and_whitespace_identical_requirements(self):
+        prev = self._build_synthetic_wheel(
+            "synth-0.2.0-py3-none-any.whl",
+            "0.2.0",
+            "Requires-Python:  >=3.11  \nRequires-Dist: alpha>=1\nRequires-Dist:  beta>=2 \n",
+        )
+        curr = self._build_synthetic_wheel(
+            "synth-0.2.1-py3-none-any.whl",
+            "0.2.1",
+            "Requires-Python: >=3.11\nRequires-Dist: beta>=2\nRequires-Dist: alpha>=1  \n",
+        )
+        response = self.cli(curr, "--compare", prev, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        data = json.loads(response.stdout)
+        comp = data["comparison"]
+        self.assertIsNone(comp["requires_python_change"])
+        self.assertEqual(comp["added_requires_dist"], [])
+        self.assertEqual(comp["removed_requires_dist"], [])
+        phases = {c["phase"] for c in data["checks"]}
+        self.assertNotIn("requires-python changed", phases)
+        self.assertNotIn("added dependencies", phases)
+        self.assertNotIn("removed dependencies", phases)
+
+
+    def test_compare_redacts_direct_reference_urls_in_json_and_text(self):
+        secret_old = "private-dep @ https://secret-old-token@internal.example.invalid/old.git"
+        secret_new = "private-dep @ https://secret-new-token@internal.example.invalid/new.git"
+        prev = self._build_synthetic_wheel(
+            "synth-0.3.0-py3-none-any.whl",
+            "0.3.0",
+            f"Requires-Dist: ordinary>=1\nRequires-Dist: {secret_old}\n",
+        )
+        curr = self._build_synthetic_wheel(
+            "synth-0.3.1-py3-none-any.whl",
+            "0.3.1",
+            f"Requires-Dist: ordinary>=2\nRequires-Dist: {secret_new}\n",
+        )
+        for extra in (["--json"], []):
+            response = self.cli(curr, "--compare", prev, *extra)
+            self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+            combined = response.stdout + response.stderr
+            for leak in ("secret-old-token", "secret-new-token", "internal.example.invalid", "private-dep @"):
+                self.assertNotIn(leak, combined)
+            if extra:
+                data = json.loads(response.stdout)
+                comp = data["comparison"]
+                self.assertTrue(comp["direct_references_changed"])
+                self.assertEqual(comp["added_requires_dist"], ["ordinary>=2"])
+                self.assertEqual(comp["removed_requires_dist"], ["ordinary>=1"])
+                phases = {c["phase"]: c["status"] for c in data["checks"]}
+                self.assertEqual(phases["dependencies"], "warn")
+                self.assertEqual(phases["direct-reference dependencies changed"], "warn")
+            else:
+                self.assertIn("direct-reference dependencies changed", response.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
