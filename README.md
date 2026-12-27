@@ -4,8 +4,8 @@
 
 A zero-runtime-dependency developer CLI to verify the exact package you ship:
 validate wheel integrity, install it into a clean temporary Python environment,
-smoke-test imports and command-line entry points, and compare it with the
-previous release.
+smoke-test imports and command-line entry points, compare it with the
+previous release, and enforce a version-controlled artifact contract.
 
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -15,6 +15,7 @@ previous release.
 |---|---|
 | Unit tests pass, but a wheel forgot a module. | Test the installed wheel from an empty consumer directory. |
 | A command disappears between releases. | Compare old/new artifacts and flag removed console scripts. |
+| A required package-data file is missing. | Enforce a declared release contract before running code. |
 | ZIP or RECORD content was damaged. | Verify file sizes and hashes without executing code. |
 
 ## See it fail, then pass
@@ -53,7 +54,7 @@ python demo/run_demo.py
 
 The demo generates two self-contained synthetic wheels, explicitly runs their
 consumer checks in disposable virtual environments, then compares releases.
-It expects two successful checks and two deliberately failing checks, and exits
+It expects two successful checks and three deliberately failing checks, and exits
 zero only when the results match those expectations. Pip package-index access is
 disabled. This demo does not publish anything.
 
@@ -107,6 +108,57 @@ report, rather than treating every file removal as incompatible.
 The two wheels must declare the same distribution. No previous-release wheel
 code executes. The comparison uses only local files and excludes versioned
 `dist-info` metadata from payload counts.
+
+## Release contracts (new in v0.3)
+
+Keep a small JSON file in your repository that describes what a release artifact
+must include. The contract never executes code and is evaluated only after
+archive integrity passes.
+
+```json
+{
+  "package": "my-package",
+  "required_files": ["my_package/data/*.json", "*.dist-info/METADATA"],
+  "forbidden_files": ["*.pyc", "*/__pycache__/*"],
+  "required_entrypoints": ["my-tool"],
+  "max_size_bytes": 10485760,
+  "max_uncompressed_bytes": 52428800
+}
+```
+
+```bash
+python -m freshstart dist/my_package-1.0.0-py3-none-any.whl \
+  --contract release-contract.json --json
+```
+
+Supported optional keys:
+
+| Key | Meaning |
+|---|---|
+| `package` | Expected distribution name (case-insensitive, hyphens/underscores/dots normalized). |
+| `version` | Exact metadata version string, if the release pipeline supplies one. |
+| `required_files` | Each archive-relative glob must match at least one file. |
+| `forbidden_files` | No archive file may match these globs. |
+| `required_entrypoints` | Require declared console-script names without running them. |
+| `max_size_bytes` | Maximum compressed wheel size, in bytes. |
+| `max_uncompressed_bytes` | Maximum sum of members' uncompressed sizes, in bytes. |
+
+Globs use Python's case-sensitive `fnmatch` syntax: `*` can match slash
+characters; patterns are matched against stored archive paths, not the host
+filesystem. Use actual wheel paths including `dist-info` when desired.
+Unknown keys, duplicate keys and invalid rules produce CLI argument errors
+(exit 2). Any contract failure produces exit 1 and blocks explicitly requested
+consumer execution until fixed. A contract is not a security scanner; it checks
+only the rules that you specify. JSON reports now use schema version 3 and include
+the contract filename and measured compressed/uncompressed sizes.
+
+Try the included contract against the good and deliberately broken demo wheels:
+
+```bash
+python demo/make_wheels.py
+python -m freshstart demo/dist/freshstart_demo-0.1.0-py3-none-any.whl --contract demo/release-contract.json
+python -m freshstart demo/dist/freshstart_demo-0.2.0-py3-none-any.whl --contract demo/release-contract.json
+```
 
 ## What it checks
 
@@ -181,6 +233,7 @@ signatures, or automatic GitHub publishing. Linux end-to-end tests are included.
 
 ## Version history
 
+- v0.3.0: static release contract (required/forbidden paths, identity, CLI names, size budgets); structured measurements and blocked runtime after failed preflight.
 - v0.2.0: verified RECORD integrity; local release comparison; removed-command
   guard; static entrypoint diagnostics; actionable runtime failure hints.
 - v0.1.0: initial archive inspection and clean consumer smoke tests.

@@ -102,6 +102,85 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(response.returncode, 1)
         self.assertIn("not declared in target wheel console_scripts", response.stdout)
 
+    def contract(self, data):
+        path = self.root / "contract.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_release_contract_passes_without_execution(self):
+        contract = self.contract({
+            "package": "FreshStart_Demo",
+            "version": "0.1.0",
+            "required_files": ["freshstart_demo/core.py", "*.dist-info/METADATA"],
+            "forbidden_files": ["*.pyc"],
+            "required_entrypoints": ["freshstart-demo"],
+            "max_size_bytes": 16384,
+            "max_uncompressed_bytes": 32768,
+        })
+        response = self.cli(self.good, "--contract", contract, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        report = json.loads(response.stdout)
+        self.assertEqual(report["schema_version"], 3)
+        self.assertEqual(report["contract"], "contract.json")
+        self.assertEqual(report["size_bytes"], self.good.stat().st_size)
+        self.assertTrue(all(c["status"] == "pass" for c in report["checks"]
+                            if c["phase"].startswith("contract")))
+        self.assertEqual(report["checks"][-1]["status"], "skip")
+        self.assertNotIn("venv", [c["phase"] for c in report["checks"]])
+
+    def test_contract_missing_data_and_entrypoint_prevents_opted_in_execution(self):
+        contract = self.contract({
+            "required_files": ["freshstart_demo/core.py"],
+            "required_entrypoints": ["freshstart-demo"],
+        })
+        response = self.cli(self.bad, "--contract", contract, "--run", "--import", "freshstart_demo", "--json")
+        self.assertEqual(response.returncode, 1, response.stdout + response.stderr)
+        report = json.loads(response.stdout)
+        phases = {c["phase"]: c["status"] for c in report["checks"]}
+        self.assertEqual(phases["contract required file"], "fail")
+        self.assertEqual(phases["contract entrypoint"], "fail")
+        self.assertEqual(phases["runtime"], "skip")
+        self.assertNotIn("venv", phases)
+
+    def test_contract_rejects_forbidden_files_version_and_size(self):
+        contract = self.contract({
+            "package": "another-package",
+            "version": "99",
+            "forbidden_files": ["freshstart_demo/*.py"],
+            "max_size_bytes": 1,
+            "max_uncompressed_bytes": 1,
+        })
+        response = self.cli(self.good, "--contract", contract, "--json")
+        self.assertEqual(response.returncode, 1)
+        phases = {c["phase"]: c for c in json.loads(response.stdout)["checks"]}
+        for name in ("contract package", "contract version", "contract forbidden file",
+                     "contract wheel size", "contract uncompressed size"):
+            self.assertEqual(phases[name]["status"], "fail")
+        self.assertIn("freshstart_demo/core.py", phases["contract forbidden file"]["detail"])
+
+    def test_contract_validation_errors_are_argument_errors(self):
+        invalid = [
+            {"typo_field": True},
+            {"required_files": ["../outside"]},
+            {"max_size_bytes": True},
+            {"required_entrypoints": ["../foo"]},
+            {"required_files": []},
+            {"package": "space name"},
+            {},
+        ]
+        for data in invalid:
+            with self.subTest(data=data):
+                response = self.cli(self.good, "--contract", self.contract(data))
+                self.assertEqual(response.returncode, 2)
+                self.assertIn("invalid release contract", response.stderr)
+
+    def test_duplicate_contract_keys_rejected(self):
+        path = self.root / "dupe.json"
+        path.write_text('{"package": "a", "package": "b"}')
+        response = self.cli(self.good, "--contract", path)
+        self.assertEqual(response.returncode, 2)
+        self.assertIn("duplicate contract key", response.stderr)
+
     def test_unsafe_archive_rejected(self):
         path = self.root / "unsafe-1.0-py3-none-any.whl"
         with zipfile.ZipFile(path, "w") as z:

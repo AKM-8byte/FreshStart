@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "freshstart-smoke"
-version = "0.2.0"
+version = "0.3.0"
 description = "Smoke-test Python wheels as a first-time consumer"
 readme = "README.md"
 requires-python = ">=3.10"
