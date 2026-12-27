@@ -1,29 +1,69 @@
 # FreshStart
 
-**Test the package your users install, not just the code you developed.**
+**Catch broken Python wheels before your users do.**
 
-A release can pass every test in your checkout and still fail when a user installs
-it from a wheel. Missing package data, forgotten dependencies and broken imports
-often surface only in a clean consumer environment.
+A zero-runtime-dependency developer CLI to verify the exact package you ship:
+validate wheel integrity, install it into a clean temporary Python environment,
+smoke-test imports and command-line entry points, and compare it with the
+previous release.
 
-FreshStart inspects a Python wheel without executing it. When you explicitly
-opt in, it installs that exact artifact in a new temporary virtual environment
-and runs your chosen smoke checks from an empty consumer directory.
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Tests](https://github.com/DoneitP1/FreshStart/actions/workflows/ci.yml/badge.svg)](https://github.com/DoneitP1/FreshStart/actions/workflows/ci.yml)
 
-## Try it in 30 seconds
+| Before release | FreshStart |
+|---|---|
+| Unit tests pass, but a wheel forgot a module. | Test the installed wheel from an empty consumer directory. |
+| A command disappears between releases. | Compare old/new artifacts and flag removed console scripts. |
+| ZIP or RECORD content was damaged. | Verify file sizes and hashes without executing code. |
 
-Requires Python 3.10+ with the standard-library `venv` and `ensurepip` modules.
-The tool itself has no runtime dependencies.
+## See it fail, then pass
+
+These are abbreviated outputs from the included synthetic demo. Both wheels
+install; only one imports successfully.
+
+```text
+FreshStart · freshstart-demo 0.1.0 [consumer]
+PASS  integrity: verified 5 RECORD digests and sizes
+PASS  install: exit 0
+PASS  import freshstart_demo: exit 0
+PASS  entrypoint freshstart-demo: exit 0
+PASS
+```
+
+```text
+FreshStart · freshstart-demo 0.2.0 [consumer]
+PASS  install: exit 0
+FAIL  import freshstart_demo: exit 1
+ModuleNotFoundError: No module named 'freshstart_demo.missing'
+Next: Check whether the missing module ships in the wheel or is declared as a runtime dependency.
+FAIL
+```
+
+## Try it locally
+
+Requires Python 3.10+ with standard-library `venv` and `ensurepip` modules.
+No account, tokens or third-party runtime packages required.
+
+```bash
+git clone https://github.com/DoneitP1/FreshStart.git
+cd FreshStart
+python demo/run_demo.py
+```
+
+The demo generates two self-contained synthetic wheels, explicitly runs their
+consumer checks in disposable virtual environments, then compares releases.
+It expects two successful checks and two deliberately failing checks, and exits
+zero only when the results match those expectations. Pip package-index access is
+disabled. This demo does not publish anything.
+
+Or run each smoke check directly:
 
 ```bash
 python demo/make_wheels.py
 python -m freshstart demo/dist/freshstart_demo-0.1.0-py3-none-any.whl --run --import freshstart_demo
 python -m freshstart demo/dist/freshstart_demo-0.2.0-py3-none-any.whl --run --import freshstart_demo
 ```
-
-The first wheel installs and imports. The second also installs successfully,
-but importing it fails because the wheel references a module it does not ship.
-FreshStart returns 1 for the failing consumer check.
 
 ## Use on your own project
 
@@ -120,6 +160,14 @@ Run the command in a job after the trusted project's normal wheel build, e.g.:
 
 This assumes FreshStart is available in the job's working environment; install
 it from a trusted local checkout or wheel. It does not require a GitHub token.
+
+## Why this exists
+
+Package-build failures are not hypothetical. For example, the Universal
+Dependencies tools project reported [missing packaged JSON data](https://github.com/UniversalDependencies/tools/issues/164)
+in a wheel built from a release tag. FreshStart is a complementary release
+smoke-test tool, not a claim that it detects every packaging failure.
+Use representative import/CLI checks for your own distribution.
 
 ## Development
 

@@ -12,6 +12,20 @@ license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "FreshStart contributors"}]
 dependencies = []
+keywords = ["python-wheel", "python-packaging", "smoke-test", "release-validation", "cli", "ci", "developer-tools"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+
+[project.urls]
+Homepage = "https://github.com/DoneitP1/FreshStart"
+Repository = "https://github.com/DoneitP1/FreshStart"
+Issues = "https://github.com/DoneitP1/FreshStart/issues"
 
 [project.scripts]
 freshstart = "freshstart.cli:main"
