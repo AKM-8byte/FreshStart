@@ -256,7 +256,7 @@ class TestFreshStart(unittest.TestCase):
         self.assertIn("missing RECORD", response.stdout)
 
 
-    def _build_synthetic_wheel(self, filename, version, metadata_extra=""):
+    def _build_synthetic_wheel(self, filename, version, metadata_extra="", *, tags=("py3-none-any",)):
         import base64, hashlib
         path = self.root / filename
         dist = f"synth-{version}.dist-info"
@@ -265,7 +265,10 @@ class TestFreshStart(unittest.TestCase):
             f"{dist}/METADATA": (
                 f"Metadata-Version: 2.1\nName: synth\nVersion: {version}\n{metadata_extra}"
             ).encode("utf-8"),
-            f"{dist}/WHEEL": b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            f"{dist}/WHEEL": (
+                "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\n"
+                + "".join(f"Tag: {tag}\n" for tag in tags)
+            ).encode("utf-8"),
         }
         record_lines = []
         for name, data in files.items():
@@ -277,6 +280,44 @@ class TestFreshStart(unittest.TestCase):
                 z.writestr(name, data)
             z.writestr(f"{dist}/RECORD", "\n".join(record_lines) + "\n")
         return path
+
+    def test_wheel_tags_match_as_sets(self):
+        cases = [
+            ("py3-none-any", ["py3-none-any"]),
+            ("py3-none-any", ["PY3-none-any", "py3-none-any"]),
+            ("2build-py2.py3-none-any", ["py3-none-any", "py2-none-any"]),
+            ("cp311-abi3.cp311-linux_x86_64.win_amd64", [
+                "cp311-cp311-win_amd64", "cp311-abi3-linux_x86_64",
+                "cp311-abi3-win_amd64", "cp311-cp311-linux_x86_64",
+            ]),
+        ]
+        for suffix, tags in cases:
+            with self.subTest(suffix=suffix):
+                path = self._build_synthetic_wheel(f"synth-1-{suffix}.whl", "1", tags=tags)
+                response = self.cli(path, "--json")
+                self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+
+    def test_wheel_tags_reject_mismatches_and_malformed_tags(self):
+        cases = [
+            ("py3-none-any", ["py2-none-any"], "do not match"),
+            ("1-py2.py3-none-any", ["py3-none-any"], "do not match"),
+            ("py3-none-any", ["py3-none-any", "py2-none-any"], "do not match"),
+            ("py3-none-any", ["py3--any"], "invalid WHEEL Tag"),
+            ("py2.py3-none-any", ["py2.py3-none-any"], "invalid WHEEL Tag"),
+            ("py3-none-any", ["py3-none-any", "bad"], "invalid WHEEL Tag"),
+            ("py2..py3-none-any", ["py2-none-any", "py3-none-any"], "invalid wheel filename"),
+            ("py3-none", ["py3-none-any"], "invalid wheel filename"),
+            ("3py-none-any", ["py3-none-any"], "invalid wheel filename"),
+            ("bad-py3-none-any", ["py3-none-any"], "invalid wheel filename"),
+        ]
+        for suffix, tags, diagnostic in cases:
+            with self.subTest(suffix=suffix, tags=tags):
+                path = self._build_synthetic_wheel(f"synth-1-{suffix}.whl", "1", tags=tags)
+                response = self.cli(path, "--json")
+                self.assertEqual(response.returncode, 1, response.stdout + response.stderr)
+                archive = next(c for c in json.loads(response.stdout)["checks"] if c["phase"] == "archive")
+                self.assertEqual(archive["status"], "fail")
+                self.assertIn(diagnostic, archive["detail"])
 
     def test_compare_reports_python_and_dependency_requirement_changes(self):
         prev = self._build_synthetic_wheel(

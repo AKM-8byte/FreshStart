@@ -165,6 +165,9 @@ python -m freshstart demo/dist/freshstart_demo-0.2.0-py3-none-any.whl --contract
 ## What it checks
 
 - Static wheel structure, metadata and RECORD path coverage.
+- The filename's compatibility tags must match the expanded `Tag` headers in
+  `WHEEL`. This checks consistency only. A matching wheel may still be
+  incompatible with the current interpreter or platform.
 - **v0.2:** stream and verify each RECORD content hash and size before installation.
 - **v0.2:** validate declared console script syntax and warn about missing target modules; dependencies may provide those modules.
 - **v0.2:** optional local previous-release comparison and actionable failed-step hints.
