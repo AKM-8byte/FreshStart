@@ -231,6 +231,12 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
             if unrecorded:
                 raise ValueError(f"{len(unrecorded)} files missing from RECORD")
             verify_record(z, records, base, report)
+            filename_name = canonical_package(wheel.name.partition("-")[0])
+            dist_name = base.removesuffix(".dist-info").rpartition("-")[0]
+            if filename_name != canonical_package(report.package):
+                raise ValueError("wheel filename distribution does not match METADATA Name")
+            if filename_name != canonical_package(dist_name):
+                raise ValueError("wheel filename distribution does not match .dist-info directory")
             entrypoint_path = f"{base}/entry_points.txt"
             if entrypoint_path in files:
                 config = configparser.ConfigParser(interpolation=None)

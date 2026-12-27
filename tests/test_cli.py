@@ -34,6 +34,33 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(report["mode"], "inspect")
         self.assertEqual(report["checks"][-1]["status"], "skip")
 
+    def test_normalized_distribution_names(self):
+        path = self.good.rename(self.root / "FreshStart.Demo-0.1.0-py3-none-any.whl")
+        response = self.cli(path, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+
+    def test_renamed_wheel_fails_static_inspection(self):
+        path = self.good.rename(self.root / "different_project-0.1.0-py3-none-any.whl")
+        response = self.cli(path, "--json")
+        self.assertEqual(response.returncode, 1)
+        checks = json.loads(response.stdout)["checks"]
+        archive = next(c for c in checks if c["phase"] == "archive")
+        self.assertEqual(archive["status"], "fail")
+        self.assertIn("METADATA Name", archive["detail"])
+
+    def test_mismatched_dist_info_directory(self):
+        path = self.root / "freshstart_demo-0.1.0-1-py3-none-any.whl"
+        old, new = "freshstart_demo-0.1.0.dist-info", "other-0.1.0.dist-info"
+        with zipfile.ZipFile(self.good) as source, zipfile.ZipFile(path, "w") as target:
+            for name in source.namelist():
+                data = source.read(name)
+                if name.endswith("/RECORD"):
+                    data = data.replace(old.encode(), new.encode())
+                target.writestr(name.replace(old, new), data)
+        response = self.cli(path, "--json")
+        self.assertEqual(response.returncode, 1)
+        self.assertIn("does not match .dist-info directory", response.stdout)
+
     def test_run_requires_explicit_permission(self):
         response = self.cli(self.good, "--import", "freshstart_demo")
         self.assertEqual(response.returncode, 2)
