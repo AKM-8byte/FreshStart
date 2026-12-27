@@ -54,6 +54,7 @@ class Report:
     version: str | None = None
     comparison: dict | None = None
     inventory: dict[str, str] = field(default_factory=dict, repr=False)
+    entrypoint_targets: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def passed(self) -> bool:
@@ -65,6 +66,7 @@ class Report:
     def data(self):
         data = asdict(self)
         data.pop("inventory")
+        data.pop("entrypoint_targets")
         return {"schema_version": 2, **data, "passed": self.passed}
 
 
@@ -148,16 +150,25 @@ def compare_releases(previous: Report, current: Report, strict: bool):
     changed = sorted(path for path in old.keys() & new.keys() if old[path] != new[path])
     removed_entrypoints = sorted(set(previous.entrypoints) - set(current.entrypoints))
     added_entrypoints = sorted(set(current.entrypoints) - set(previous.entrypoints))
+    before, after = previous.entrypoint_targets, current.entrypoint_targets
+    changed_entrypoints = [
+        {"name": name, "previous_target": before[name], "current_target": after[name]}
+        for name in sorted(before.keys() & after.keys()) if before[name] != after[name]
+    ]
     current.comparison = {
         "previous_version": previous.version, "current_version": current.version,
         "added_files": added, "removed_files": removed, "changed_files": changed,
         "added_entrypoints": added_entrypoints, "removed_entrypoints": removed_entrypoints,
+        "changed_entrypoints": changed_entrypoints,
     }
     current.add("compare", "pass", f"{previous.version} -> {current.version}: "
                 f"{len(added)} added, {len(removed)} removed, {len(changed)} changed payload files")
     if removed:
         current.add("removed files", "warn", ", ".join(removed[:10]) +
                     (f" (+{len(removed)-10} more)" if len(removed) > 10 else ""))
+    for change in changed_entrypoints:
+        current.add("changed entrypoint", "warn",
+                    f"{change['name']}: {change['previous_target']} -> {change['current_target']}")
     if removed_entrypoints:
         current.add("removed entrypoints", "fail" if strict else "warn", ", ".join(removed_entrypoints))
 
@@ -227,6 +238,7 @@ def inspect_wheel(wheel: Path, report: Report) -> bool:
                             raise ValueError(f"invalid console script target: {name}")
                         if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\s*\[[^]\n]+\])?", target.split(":", 1)[1].strip(), re.ASCII):
                             raise ValueError(f"invalid console script callable: {name}")
+                        report.entrypoint_targets[name] = target
                         module_path = module.replace(".", "/")
                         if not any(path == module_path + ".py" or path.startswith(module_path + "/")
                                    or path.endswith("/" + module_path + ".py") or "/" + module_path + "/" in path

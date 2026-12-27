@@ -87,6 +87,36 @@ class TestFreshStart(unittest.TestCase):
         self.assertEqual(report["comparison"]["removed_entrypoints"], ["freshstart-demo"])
         self.assertEqual(report["checks"][-1]["status"], "skip")
 
+    def test_compare_metadata_only_target_change(self):
+        candidate = demo.make_wheel(self.root, version="0.3.0", target="freshstart_demo.core:greet")
+        args = (candidate, "--compare", self.good, "--fail-on-removed-entrypoints")
+        response = self.cli(*args, "--json")
+        self.assertEqual(response.returncode, 0, response.stdout + response.stderr)
+        report = json.loads(response.stdout)
+        comparison = report["comparison"]
+        self.assertEqual(comparison["changed_entrypoints"], [{
+            "name": "freshstart-demo", "previous_target": "freshstart_demo.core:main",
+            "current_target": "freshstart_demo.core:greet",
+        }])
+        for field in ("added_files", "removed_files", "changed_files",
+                      "added_entrypoints", "removed_entrypoints"):
+            self.assertEqual(comparison[field], [])
+        self.assertEqual(report["mode"], "inspect")
+        human = self.cli(*args)
+        self.assertEqual(human.returncode, 0)
+        self.assertIn("WARN", human.stdout)
+        self.assertIn("freshstart-demo: freshstart_demo.core:main -> freshstart_demo.core:greet",
+                      human.stdout)
+
+    def test_compare_unchanged_entrypoint_target(self):
+        candidate = demo.make_wheel(self.root, version="0.3.0")
+        response = self.cli(candidate, "--compare", self.good, "--json")
+        self.assertEqual(response.returncode, 0, response.stderr)
+        report = json.loads(response.stdout)
+        self.assertEqual(report["comparison"]["changed_entrypoints"], [])
+        self.assertNotIn("entrypoint_targets", report)
+        self.assertFalse(any(check["status"] == "warn" for check in report["checks"]))
+
     def test_compare_strict_fails_on_removed_script(self):
         response = self.cli(self.bad, "--compare", self.good, "--fail-on-removed-entrypoints")
         self.assertEqual(response.returncode, 1)

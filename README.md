@@ -100,9 +100,11 @@ python -m freshstart demo/dist/freshstart_demo-0.2.0-py3-none-any.whl \
 
 The synthetic old release includes a `freshstart-demo` command; the candidate
 removes its module and command. The comparison lists added, removed and changed
-payload files using verified content hashes, and flags removed console script
-names. By default removals are warnings; the opt-in strict flag fails on removed
-commands. An intentional breaking change can still be legitimate: review the
+payload files using verified content hashes. It also flags removed console scripts
+and changed targets for commands that keep their names. The JSON field
+`comparison.changed_entrypoints` lists each name and its previous and current
+targets. A changed target is a warning even in strict mode. The opt-in strict
+flag turns a removed command into a failure. An intentional breaking change can still be legitimate: review the
 report, rather than treating every file removal as incompatible.
 The two wheels must declare the same distribution. No previous-release wheel
 code executes. The comparison uses only local files and excludes versioned

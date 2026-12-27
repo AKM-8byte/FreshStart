@@ -8,10 +8,11 @@ from pathlib import Path
 import zipfile
 
 
-def make_wheel(directory: Path, broken: bool = False) -> Path:
+def make_wheel(directory: Path, broken: bool = False, *,
+               version: str | None = None, target: str = "freshstart_demo.core:main") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     name = "freshstart_demo"
-    version = "0.1.0" if not broken else "0.2.0"
+    version = version or ("0.2.0" if broken else "0.1.0")
     dist = f"{name}-{version}.dist-info"
     source = "from .core import greet\n"
     if broken:
@@ -26,7 +27,7 @@ def make_wheel(directory: Path, broken: bool = False) -> Path:
         del files[f"{name}/core.py"]
     else:
         files[f"{name}/core.py"] += b"\ndef main():\n    print(greet())\n"
-        files[f"{dist}/entry_points.txt"] = b"[console_scripts]\nfreshstart-demo = freshstart_demo.core:main\n"
+        files[f"{dist}/entry_points.txt"] = f"[console_scripts]\nfreshstart-demo = {target}\n".encode()
     out = io.StringIO(newline="")
     writer = csv.writer(out, lineterminator="\n")
     for path, data in files.items():
