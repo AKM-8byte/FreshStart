@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freshstart-smoke"
+version = "0.2.0"
+description = "Smoke-test Python wheels as a first-time consumer"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "FreshStart contributors"}]
+dependencies = []
+
+[project.scripts]
+freshstart = "freshstart.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["freshstart*"]

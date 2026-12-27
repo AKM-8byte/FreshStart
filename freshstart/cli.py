@@ -1,0 +1,426 @@
+"""Read-only wheel inspection and explicitly opted-in consumer smoke tests."""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import csv
+import configparser
+import email.parser
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import signal
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+import zlib
+from dataclasses import asdict, dataclass, field
+
+from . import __version__
+
+MAX_METADATA = 2 * 1024 * 1024
+MAX_MEMBERS = 100_000
+MAX_UNCOMPRESSED = 512 * 1024 * 1024
+MAX_COMPRESSED = 512 * 1024 * 1024
+HASH_ALGORITHMS = {"sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512", "blake2b", "blake2s"}
+IMPORT_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\Z", re.ASCII)
+ENTRYPOINT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z", re.ASCII)
+
+
+@dataclass
+class Check:
+    phase: str
+    status: str
+    detail: str
+    seconds: float | None = None
+    hint: str | None = None
+
+
+@dataclass
+class Report:
+    artifact: str
+    mode: str
+    checks: list[Check] = field(default_factory=list)
+    package: str | None = None
+    entrypoints: list[str] = field(default_factory=list)
+    version: str | None = None
+    comparison: dict | None = None
+    inventory: dict[str, str] = field(default_factory=dict, repr=False)
+
+    @property
+    def passed(self) -> bool:
+        return not any(check.status == "fail" for check in self.checks)
+
+    def add(self, phase: str, status: str, detail: str, seconds=None, hint=None):
+        self.checks.append(Check(phase, status, detail, seconds, hint))
+
+    def data(self):
+        data = asdict(self)
+        data.pop("inventory")
+        return {"schema_version": 2, **data, "passed": self.passed}
+
+
+def safe_member(name: str) -> bool:
+    parts = PurePosixPath(name).parts
+    return bool(parts) and not name.startswith("/") and not "\\" in name and not any(
+        p in {"", "..", "."} or ":" in p for p in name.rstrip("/").split("/")
+    ) and not any(ord(char) < 32 or ord(char) == 127 for char in name)
+
+
+def read_small(z: zipfile.ZipFile, name: str) -> str:
+    info = z.getinfo(name)
+    if info.file_size > MAX_METADATA:
+        raise ValueError(f"metadata exceeds {MAX_METADATA} bytes")
+    with z.open(info) as f:
+        data = f.read(MAX_METADATA + 1)
+    if len(data) > MAX_METADATA:
+        raise ValueError("metadata exceeds size limit")
+    return data.decode("utf-8")
+
+
+def verify_record(z: zipfile.ZipFile, records: list[list[str]], base: str, report: Report):
+    verified = 0
+    record_path = f"{base}/RECORD"
+    for path, digest, size in records:
+        if path == record_path:
+            if digest or size:
+                raise ValueError("RECORD must not contain its own digest or size")
+            continue
+        if not digest or not size:
+            raise ValueError(f"RECORD missing digest or size: {path}")
+        algorithm, separator, expected = digest.partition("=")
+        if not separator or algorithm not in HASH_ALGORITHMS or not re.fullmatch(r"[A-Za-z0-9_-]+", expected):
+            raise ValueError(f"unsupported or missing RECORD digest: {path}")
+        if not size.isascii() or not size.isdecimal():
+            raise ValueError(f"invalid RECORD size: {path}")
+        info = z.getinfo(path)
+        if int(size) != info.file_size:
+            raise ValueError(f"RECORD size mismatch: {path}")
+        hasher = hashlib.new(algorithm)
+        stable_hasher = hashlib.sha256()
+        remaining = info.file_size
+        with z.open(info) as file:
+            while remaining:
+                chunk = file.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError(f"unexpected end of archive member: {path}")
+                hasher.update(chunk)
+                stable_hasher.update(chunk)
+                remaining -= len(chunk)
+            if file.read(1):
+                raise ValueError(f"archive member larger than declared size: {path}")
+        actual = base64.urlsafe_b64encode(hasher.digest()).decode("ascii").rstrip("=")
+        if not hmac.compare_digest(expected, actual):
+            raise ValueError(f"RECORD hash mismatch: {path}")
+        # Normalize versioned .data directory; omit metadata-only changes.
+        if not path.startswith(base + "/"):
+            data_prefix = base.removesuffix(".dist-info") + ".data/"
+            normalized = "{wheel}.data/" + path[len(data_prefix):] if path.startswith(data_prefix) else path
+            if normalized in report.inventory:
+                raise ValueError(f"ambiguous normalized wheel path: {normalized}")
+            report.inventory[normalized] = stable_hasher.hexdigest()
+        verified += 1
+    report.add("integrity", "pass", f"verified {verified} RECORD digests and sizes")
+
+
+def canonical_package(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def compare_releases(previous: Report, current: Report, strict: bool):
+    if not previous.passed:
+        current.add("compare", "fail", "previous wheel failed its own archive verification")
+        return
+    if canonical_package(previous.package or "") != canonical_package(current.package or ""):
+        current.add("compare", "fail", "wheel distributions differ; comparison requires the same package")
+        return
+    old, new = previous.inventory, current.inventory
+    added = sorted(new.keys() - old.keys())
+    removed = sorted(old.keys() - new.keys())
+    changed = sorted(path for path in old.keys() & new.keys() if old[path] != new[path])
+    removed_entrypoints = sorted(set(previous.entrypoints) - set(current.entrypoints))
+    added_entrypoints = sorted(set(current.entrypoints) - set(previous.entrypoints))
+    current.comparison = {
+        "previous_version": previous.version, "current_version": current.version,
+        "added_files": added, "removed_files": removed, "changed_files": changed,
+        "added_entrypoints": added_entrypoints, "removed_entrypoints": removed_entrypoints,
+    }
+    current.add("compare", "pass", f"{previous.version} -> {current.version}: "
+                f"{len(added)} added, {len(removed)} removed, {len(changed)} changed payload files")
+    if removed:
+        current.add("removed files", "warn", ", ".join(removed[:10]) +
+                    (f" (+{len(removed)-10} more)" if len(removed) > 10 else ""))
+    if removed_entrypoints:
+        current.add("removed entrypoints", "fail" if strict else "warn", ", ".join(removed_entrypoints))
+
+
+def inspect_wheel(wheel: Path, report: Report) -> bool:
+    """Do not extract archives or execute code."""
+    try:
+        if wheel.stat().st_size > MAX_COMPRESSED:
+            raise ValueError("wheel exceeds 512 MiB compressed inspection limit")
+        with zipfile.ZipFile(wheel) as z:
+            infos = z.infolist()
+            if len(infos) > MAX_MEMBERS:
+                raise ValueError("wheel has too many archive members")
+            if sum(i.file_size for i in infos) > MAX_UNCOMPRESSED:
+                raise ValueError("wheel exceeds 512 MiB uncompressed inspection limit")
+            names = [i.filename for i in infos]
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate archive paths")
+            if any(not safe_member(i.filename) or stat.S_ISLNK(i.external_attr >> 16) for i in infos):
+                raise ValueError("unsafe archive path or symlink")
+            files = {i.filename for i in infos if not i.is_dir()}
+            dirs = {name.split("/")[0] for name in names if name.split("/")[0].endswith(".dist-info")}
+            if len(dirs) != 1:
+                raise ValueError("wheel must have exactly one .dist-info directory")
+            base = dirs.pop()
+            for required in ("METADATA", "WHEEL", "RECORD"):
+                if f"{base}/{required}" not in files:
+                    raise ValueError(f"missing {required}")
+            md = email.parser.Parser().parsestr(read_small(z, f"{base}/METADATA"))
+            report.package, report.version = md.get("Name"), md.get("Version")
+            if not report.package or not report.version:
+                raise ValueError("missing package name or version")
+            if any("@" in req or re.search(r"(?:https?|file|git\+\w+)://", req, re.I)
+                   for req in md.get_all("Requires-Dist", [])):
+                report.add("dependencies", "warn", "direct-reference dependency detected; runtime check refused")
+            wheel_metadata = email.parser.Parser().parsestr(read_small(z, f"{base}/WHEEL"))
+            if not wheel_metadata.get("Wheel-Version") or not wheel_metadata.get_all("Tag"):
+                raise ValueError("missing Wheel-Version or Tag")
+            records = list(csv.reader(io.StringIO(read_small(z, f"{base}/RECORD"))))
+            if any(len(row) != 3 for row in records):
+                raise ValueError("invalid RECORD row")
+            recorded = [row[0] for row in records]
+            if len(recorded) != len(set(recorded)):
+                raise ValueError("duplicated RECORD path")
+            missing = set(recorded) - files
+            if missing:
+                raise ValueError(f"RECORD references {len(missing)} missing files")
+            unrecorded = files - set(recorded)
+            # Optional legacy signature sidecars are excluded by the wheel spec.
+            unrecorded -= {f"{base}/RECORD.jws", f"{base}/RECORD.p7s"}
+            if unrecorded:
+                raise ValueError(f"{len(unrecorded)} files missing from RECORD")
+            verify_record(z, records, base, report)
+            entrypoint_path = f"{base}/entry_points.txt"
+            if entrypoint_path in files:
+                config = configparser.ConfigParser(interpolation=None)
+                config.optionxform = str
+                config.read_string(read_small(z, entrypoint_path))
+                if config.has_section("console_scripts"):
+                    report.entrypoints = list(config["console_scripts"])
+                    for name, target in config["console_scripts"].items():
+                        if not ENTRYPOINT_NAME.fullmatch(name):
+                            raise ValueError(f"invalid console script name: {name}")
+                        # Entry points may legally refer into dependencies or compiled extensions.
+                        module = target.split(":", 1)[0].strip()
+                        if not IMPORT_NAME.fullmatch(module) or ":" not in target:
+                            raise ValueError(f"invalid console script target: {name}")
+                        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\s*\[[^]\n]+\])?", target.split(":", 1)[1].strip(), re.ASCII):
+                            raise ValueError(f"invalid console script callable: {name}")
+                        module_path = module.replace(".", "/")
+                        if not any(path == module_path + ".py" or path.startswith(module_path + "/")
+                                   or path.endswith("/" + module_path + ".py") or "/" + module_path + "/" in path
+                                   or re.search(r"(?:^|/)" + re.escape(module_path) + r"(?:\.[^/]+)?\.(?:so|pyd)$", path)
+                                   for path in files):
+                            report.add("entrypoint target", "warn", f"{name}: {module} not found in wheel payload; may come from a dependency")
+            report.add("archive", "pass", f"{len(files)} files; metadata and RECORD paths present")
+            if any(name.endswith(".pth") for name in files):
+                report.add("startup", "warn", ".pth file present; Python startup may execute package code")
+    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile, RuntimeError, KeyError, configparser.Error, zlib.error) as e:
+        report.add("archive", "fail", str(e))
+    return report.passed
+
+
+def clean_env(home: Path, bin_dir: Path | None = None):
+    env = {"PATH": str(bin_dir) + os.pathsep + os.defpath if bin_dir else os.defpath,
+           "HOME": str(home), "USERPROFILE": str(home), "TMPDIR": str(home),
+           "TEMP": str(home), "TMP": str(home), "PYTHONNOUSERSITE": "1",
+           "PIP_CONFIG_FILE": os.devnull, "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    if os.name == "nt":
+        for key in ("SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+    return env
+
+
+def failure_hint(phase: str, output: str) -> str:
+    if phase == "venv":
+        return "Check that this Python installation includes venv and ensurepip."
+    if phase == "install":
+        if "No matching distribution found" in output or "Could not find a version" in output:
+            return "Check the wheel's Python/platform tags and supply required local dependency wheels with --wheelhouse."
+        return "Check the wheel filename, metadata and dependency requirements."
+    if phase == "dependencies":
+        return "Check declared Requires-Dist constraints and provide compatible dependency wheels."
+    if ("ModuleNotFoundError" in output or "ImportError" in output) and phase.startswith(("import ", "entrypoint ")):
+        return "Check whether the missing module ships in the wheel or is declared as a runtime dependency."
+    if phase.startswith("entrypoint "):
+        return "Check console_scripts targets and whether --help works in a fresh installation."
+    return "Review this checkpoint's failure output; the cause may be in package code."
+
+
+def execute(report, phase, argv, cwd, env, timeout):
+    start = time.monotonic()
+    try:
+        with tempfile.TemporaryFile() as output:
+            proc = subprocess.Popen([str(x) for x in argv], cwd=cwd, env=env,
+                                    stdin=subprocess.DEVNULL, stdout=output,
+                                    stderr=subprocess.STDOUT, start_new_session=os.name == "posix")
+            try:
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    proc.kill()
+                proc.wait()
+                report.add(phase, "fail", f"timed out after {timeout}s", round(time.monotonic() - start, 3))
+                return False
+            if rc:
+                # Keep output bounded. Do not publish logs without review.
+                end = output.seek(0, os.SEEK_END)
+                output.seek(max(0, end - 2048))
+                tail = output.read().decode("utf-8", errors="replace").strip()
+                report.add(phase, "fail", f"exit {rc}" + (f":\n{tail}" if tail else ""),
+                           round(time.monotonic() - start, 3), failure_hint(phase, tail))
+                return False
+            report.add(phase, "pass", "exit 0", round(time.monotonic() - start, 3))
+            return True
+    except OSError as e:
+        report.add(phase, "fail", str(e), round(time.monotonic() - start, 3))
+        return False
+
+
+def runtime_check(wheel, report, args):
+    for name in args.entrypoints:
+        if name not in report.entrypoints:
+            report.add(f"entrypoint {name}", "fail", "not declared in target wheel console_scripts")
+    if not report.passed:
+        return
+    if any(check.phase == "dependencies" and check.status == "warn" for check in report.checks):
+        report.add("install", "fail", "direct references are unsupported in offline mode")
+        return
+    dependencies = []
+    if args.wheelhouse:
+        for dependency in sorted(args.wheelhouse.glob("*.whl")):
+            dependency_report = Report(dependency.name, "inspect")
+            if (not inspect_wheel(dependency, dependency_report)
+                    or any(c.phase == "dependencies" for c in dependency_report.checks)):
+                report.add("wheelhouse", "fail", f"unsupported or invalid dependency wheel: {dependency.name}")
+                return
+            dependencies.append(dependency)
+
+    with tempfile.TemporaryDirectory(prefix="freshstart-") as tmp:
+        root = Path(tmp)
+        home = root / "home"
+        home.mkdir()
+        consumer = root / "consumer"
+        consumer.mkdir()
+        venv = root / "venv"
+        if not execute(report, "venv", [sys.executable, "-I", "-m", "venv", str(venv)],
+                       consumer, clean_env(home), args.timeout):
+            return
+        scripts = venv / ("Scripts" if os.name == "nt" else "bin")
+        python = scripts / ("python.exe" if os.name == "nt" else "python")
+        environment = clean_env(home, scripts)
+        install = [python, "-I", "-m", "pip", "install", "--no-index", "--no-cache-dir",
+                   "--no-input", "--disable-pip-version-check", "--only-binary=:all:"]
+        if dependencies:
+            local_wheels = root / "wheelhouse"
+            local_wheels.mkdir()
+            for dependency in dependencies:
+                shutil.copy2(dependency, local_wheels / dependency.name)
+            install.extend(["--find-links", local_wheels])
+        install.append(wheel)
+        if not execute(report, "install", install, consumer, environment, args.timeout):
+            return
+        if not execute(report, "dependencies", [python, "-I", "-m", "pip", "check"],
+                       consumer, environment, args.timeout):
+            return
+        for name in args.imports:
+            execute(report, f"import {name}", [python, "-I", "-c",
+                    "import importlib,sys; importlib.import_module(sys.argv[1])", name],
+                    consumer, environment, args.timeout)
+        for name in args.entrypoints:
+            entrypoint = scripts / (name + ".exe" if os.name == "nt" else name)
+            if not entrypoint.is_file():
+                report.add(f"entrypoint {name}", "fail", "installed entrypoint missing")
+            else:
+                execute(report, f"entrypoint {name}", [entrypoint, "--help"],
+                        consumer, environment, args.timeout)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="freshstart", description=__doc__)
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("wheel", type=Path, help="local .whl file; not an URL or source directory")
+    parser.add_argument("--compare", type=Path, metavar="PREVIOUS_WHEEL", help="compare payload with a previous local wheel")
+    parser.add_argument("--fail-on-removed-entrypoints", action="store_true", help="fail if comparison finds removed console scripts")
+    parser.add_argument("--run", action="store_true", help="execute TRUSTED wheel in a temporary venv; not sandboxed")
+    parser.add_argument("--import", dest="imports", action="append", default=[], metavar="MODULE",
+                        help="explicit smoke import; repeatable")
+    parser.add_argument("--entrypoint", dest="entrypoints", action="append", default=[], metavar="NAME",
+                        help="run installed CLI with --help; repeatable")
+    parser.add_argument("--wheelhouse", type=Path, help="local wheel directory for dependencies (no package index)")
+    parser.add_argument("--timeout", type=int, default=90, help="seconds per subprocess (default 90)")
+    parser.add_argument("--json", action="store_true", help="emit JSON instead of human-readable output")
+    args = parser.parse_args(argv)
+    if args.wheel.suffix != ".whl" or not args.wheel.is_file():
+        parser.error("provide an existing .whl file")
+    if args.compare and (args.compare.suffix != ".whl" or not args.compare.is_file()):
+        parser.error("--compare requires an existing .whl file")
+    if args.fail_on_removed_entrypoints and not args.compare:
+        parser.error("--fail-on-removed-entrypoints requires --compare")
+    if not 1 <= args.timeout <= 3600:
+        parser.error("--timeout must be between 1 and 3600 seconds")
+    if (args.imports or args.entrypoints or args.wheelhouse) and not args.run:
+        parser.error("runtime options require explicit --run")
+    if args.run and not (args.imports or args.entrypoints):
+        parser.error("--run requires at least one --import or --entrypoint")
+    if any(not IMPORT_NAME.fullmatch(name) for name in args.imports):
+        parser.error("invalid import name")
+    if any(not ENTRYPOINT_NAME.fullmatch(name) or name in {".", ".."} for name in args.entrypoints):
+        parser.error("invalid entrypoint name")
+    if args.wheelhouse:
+        if not args.wheelhouse.is_dir():
+            parser.error("--wheelhouse must be an existing directory")
+        args.wheelhouse = args.wheelhouse.resolve()
+    wheel = args.wheel.resolve()
+    report = Report(wheel.name, "consumer" if args.run else "inspect")
+    if inspect_wheel(wheel, report):
+        if args.compare:
+            previous = Report(args.compare.name, "inspect")
+            inspect_wheel(args.compare.resolve(), previous)
+            compare_releases(previous, report, args.fail_on_removed_entrypoints)
+            if not previous.passed:
+                for check in previous.checks:
+                    if check.status == "fail":
+                        report.add("previous archive", "fail", check.detail)
+        if args.run and report.passed:
+            runtime_check(wheel, report, args)
+    if not args.run:
+        report.add("runtime", "skip", "inspection only; pass --run and a smoke check to execute trusted code")
+    if args.json:
+        print(json.dumps(report.data(), indent=2, ensure_ascii=False))
+    else:
+        print(f"FreshStart · {report.package or wheel.name} {report.version or ''} [{report.mode}]")
+        for check in report.checks:
+            label = check.status.upper()
+            print(f"{label:4}  {check.phase}: {check.detail}")
+            if check.hint:
+                print(f"      Next: {check.hint}")
+        print("PASS" if report.passed else "FAIL")
+    return 0 if report.passed else 1
